@@ -352,6 +352,9 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 					{
 						// tab stop goes beyond the available width, so move to the next line
 						NextLine();
+						// the tab now goes to the first tab stop of that line
+						indent = GetNextTabStop(chunkLocation.X) - chunkLocation.X;
+						elementSize.Width = indent;
 					}
 					
 					// add a chunk for the tab stop so it renders

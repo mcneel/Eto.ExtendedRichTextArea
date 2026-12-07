@@ -346,6 +346,58 @@ public class WrapTests : TestBase
 	}
 
 	[Test]
+	public void ATabThatMovesToTheNextLineShouldGoToTheFirstTabStop()
+	{
+		// When the tab stop after the text is past the right edge, the tab moves to the next line.
+		// There it has to reach the first tab stop of that line, not keep the width it had on the line before.
+		var widthOfFirstWords = NaturalWidth(("PIPE TOP WITH", false));
+		// a tab stop well before the end of the first words, so the next one is well after them
+		var tabStop = (float)Math.Ceiling(widthOfFirstWords * 0.8f);
+		var sentences = new[]
+		{
+			new[] { ("PIPE TOP WITH\tSTANCHIONS", false) },
+			// the tab as an element of its own
+			new[] { ("PIPE TOP WITH", false), ("\t", true), ("STANCHIONS", false) },
+		};
+
+		foreach (var runs in sentences)
+		{
+			foreach (var wrapMode in new[] { WrapMode.Character, WrapMode.Word })
+			{
+				var document = CreateDocument(wrapMode, runs);
+				document.TabStops = TabStopsType.Fixed(tabStop);
+				var tabStartedALine = false;
+
+				for (var width = widthOfFirstWords + 1; width <= 3 * tabStop; width += 0.5f)
+				{
+					var lines = Layout(document, width);
+					var context = $"{wrapMode}, {runs.Length} run(s), width {width}, tab stops every {tabStop}: {Describe(LineTexts(document, lines))}";
+
+					for (var i = 0; i < lines.Count; i++)
+					{
+						var line = lines[i];
+						for (var j = 0; j < line.Count; j++)
+						{
+							var chunk = line[j];
+							if (chunk.Text != "\t")
+								continue;
+							tabStartedALine |= i > 0 && j == 0;
+
+							var stops = chunk.Bounds.Right / tabStop;
+							Assert.That(chunk.Bounds.Width, Is.GreaterThan(0), $"A tab should have a width. {context}");
+							Assert.That(stops, Is.EqualTo(Math.Round(stops)).Within(0.001), $"A tab should end on a tab stop, this one ends at {chunk.Bounds.Right}. {context}");
+							if (j + 1 < line.Count)
+								Assert.That(line[j + 1].Bounds.Left, Is.EqualTo(chunk.Bounds.Right).Within(0.01f), $"The text after a tab should start where the tab ends. {context}");
+						}
+					}
+				}
+
+				Assert.That(tabStartedALine, Is.True, $"{wrapMode}, {runs.Length} run(s): expected a width where the tab moves to the next line.");
+			}
+		}
+	}
+
+	[Test]
 	public void LinesAndChunksShouldStayConsistentWhenWrapping()
 	{
 		foreach (var wrapMode in new[] { WrapMode.Character, WrapMode.Word })
