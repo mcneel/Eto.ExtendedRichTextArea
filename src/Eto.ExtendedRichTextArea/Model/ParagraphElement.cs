@@ -117,6 +117,37 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 		return i == 0 ? idx : i;
 	}
 
+	/// <summary>
+	/// Finds the last place to wrap in part of a text, which is just after its last whitespace character.
+	/// </summary>
+	/// <returns>The index to wrap at, after <paramref name="start"/>, or -1 when that part has no whitespace.</returns>
+	static int FindLastWrapIndex(string text, int start, int end)
+	{
+		for (int i = Math.Min(end, text.Length); i > start; i--)
+		{
+			if (char.IsWhiteSpace(text[i - 1]))
+				return i;
+		}
+		return -1;
+	}
+
+	/// <summary>
+	/// A place on the line being measured where a word can wrap, with the state of the line just before
+	/// the chunk that holds it, so the line can be taken back to that chunk and wrapped there.
+	/// </summary>
+	struct WrapPoint
+	{
+		public int ElementIndex;
+		public int InlineIndex;
+		public int ChunkInlineStart;
+		public int ChunkCount;
+		public int ChunkStart;
+		public int LineStart;
+		public PointF ChunkLocation;
+		public SizeF Size;
+		public float Baseline;
+	}
+
 	static readonly char[] SpecialChars = new[] { SpecialCharacters.SoftBreakCharacter, SpecialCharacters.TabCharacter };
 	protected override SizeF MeasureOverride(Attributes defaultAttributes, SizeF availableSize, PointF location)
 	{
@@ -135,14 +166,25 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 		var document = this.GetDocument();
 		var wrapMode = WrapMode ?? document?.WrapMode ?? Forms.WrapMode.Word;
 		var textAlignment = TextAlignment ?? document?.TextAlignment ?? Forms.TextAlignment.Left;
+		// the last place on the current line where a word can wrap, when wrapping by word
+		WrapPoint? wrapPoint = null;
+		// set when the line is taken back to a wrap point: where to continue in the element, and where to wrap
+		int resumeAt = -1;
+		int wrapAt = -1;
 		for (int i = 0; i < Count; i++)
 		{
-			if (i > 0)
+			var inlineStart = 0;
+			if (resumeAt >= 0)
+			{
+				// continuing inside this element, lineStart is already there
+				inlineStart = resumeAt;
+				resumeAt = -1;
+			}
+			else if (i > 0)
 				lineStart += separatorLength;
 			var element = this[i];
 			// element.Start = start; // shouldn't be needed anymore, but maybe do this in release mode to self-heal?
 
-			var inlineStart = 0;
 			do
 			{
 				var idx = element.Text?.IndexOfAny(SpecialChars, inlineStart) ?? 0;
@@ -158,6 +200,14 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 				{
 					// soft line break
 					hasSoftBreak = true;
+				}
+
+				// wrapping at a wrap point: only the text before it stays on this line
+				var wrapHere = wrapAt >= 0;
+				if (wrapHere)
+				{
+					elementLength = wrapAt - inlineStart;
+					wrapAt = -1;
 				}
 
 				var available = availableSize - new SizeF(chunkLocation.X, 0);
@@ -176,12 +226,33 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 					chunkLocation = location;
 					size = SizeF.Empty;
 					chunkStart = 0;
+					wrapPoint = null;
 				}
+
+				WrapPoint CurrentWrapPoint(int inlineIndex, int chunkInlineStart) => new WrapPoint
+				{
+					ElementIndex = i,
+					InlineIndex = inlineIndex,
+					ChunkInlineStart = chunkInlineStart,
+					ChunkCount = line.Count,
+					ChunkStart = chunkStart,
+					LineStart = lineStart,
+					ChunkLocation = chunkLocation,
+					Size = size,
+					Baseline = line.Baseline
+				};
 
 				void AddChunk(Chunk chunk)
 				{
 					if (chunk.Length <= 0)
 						return;
+					if (wrapMode == Forms.WrapMode.Word && element.Text?.Length > 0)
+					{
+						// remember the last place in this chunk where the line can wrap
+						var wrapIndex = FindLastWrapIndex(element.Text, chunk.InlineStart, chunk.InlineEnd);
+						if (wrapIndex >= 0)
+							wrapPoint = CurrentWrapPoint(wrapIndex, chunk.InlineStart);
+					}
 					line.Add(chunk);
 					line.Baseline = Math.Max(line.Baseline, baseline);
 
@@ -194,7 +265,17 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 					inlineStart += chunk.Length;
 				}
 
-				if (wrapMode != Forms.WrapMode.None && elementSize.Width > available.Width)
+				if (wrapHere)
+				{
+					// this text was on the line before, only a space at its end can be wider than the room left
+					elementSize.Width = Math.Min(elementSize.Width, Math.Max(available.Width, 0));
+					var chunk = new Chunk(element, chunkStart, elementLength, new RectangleF(chunkLocation, elementSize), inlineStart);
+					AddChunk(chunk);
+					NextLine();
+					continue;
+				}
+
+				if (wrapMode != Forms.WrapMode.None && elementLength > 0 && elementSize.Width > available.Width)
 				{
 					// split into multiple chunks if it's too wide
 					var split = FindSplitIndex(
@@ -204,14 +285,42 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 
 					if (wrapMode == Forms.WrapMode.Word && element.Text?.Length > 0)
 					{
-						// split at word boundary if possible and re-measure new width
-						split.index = BackUpToWordBoundary(element.Text, inlineStart + split.index) - inlineStart;
-						split.width = element.Measure(paragraphAttributes, available, inlineStart, split.index, out baseline).Width;
+						var wrapIndex = FindLastWrapIndex(element.Text, inlineStart, inlineStart + split.index);
+						if (wrapIndex >= 0)
+						{
+							// split after the last whitespace that fits and re-measure new width
+							split.index = wrapIndex - inlineStart;
+							split.width = element.Measure(paragraphAttributes, available, inlineStart, split.index, out baseline).Width;
+						}
+						else if (wrapPoint is WrapPoint wp)
+						{
+							// The word that does not fit started earlier on the line, in another element or
+							// after a tab. Take the line back to the chunk that holds the last wrap point and
+							// measure again from there, wrapping at that point this time.
+							while (line.Count > wp.ChunkCount)
+								line.RemoveAt(line.Count - 1);
+							line.Baseline = wp.Baseline;
+							size = wp.Size;
+							chunkLocation = wp.ChunkLocation;
+							chunkStart = wp.ChunkStart;
+							lineStart = wp.LineStart;
+							wrapPoint = null;
+							wrapAt = wp.InlineIndex;
+							resumeAt = wp.ChunkInlineStart;
+							i = wp.ElementIndex - 1;
+							break;
+						}
+						// otherwise the word is wider than the line, so it is split where it stops fitting
 					}
 
-					// couldn't split, just add the whole thing
-					if (split.index <= 0 && chunkStart == 0)
-						split.index = elementLength;
+					// FindSplitIndex gives one character even when it does not fit. That is only needed
+					// on an empty line, otherwise the character goes on the next line.
+					if (split.width <= 0 && chunkStart > 0)
+						split.index = 0;
+
+					// A space that does not fit stays at the end of the line. It must not make the line
+					// wider than the available width, or the document gets wider than its view.
+					split.width = Math.Min(split.width, Math.Max(available.Width, 0));
 
 					if (split.index > 0)
 					{
@@ -222,7 +331,11 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 
 					// new line for the rest of the text in the next iteration
 					if (split.index < elementLength)
+					{
 						NextLine();
+						// the tab or soft break after this text is handled once all of the text is placed
+						continue;
+					}
 				}
 				else
 				{
@@ -250,6 +363,10 @@ public class ParagraphElement : ContainerElement<IInlineElement>
 					inlineStart++;
 					chunkLocation.X += indent;
 					size.Width += indent;
+
+					// a word after the tab can wrap to the next line
+					if (wrapMode == Forms.WrapMode.Word)
+						wrapPoint = CurrentWrapPoint(inlineStart, inlineStart);
 				}
 				if (hasSoftBreak)
 				{
